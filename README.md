@@ -2,6 +2,13 @@
   <img src="frontend/public/medikeep.svg" alt="MediKeep" width="300" />
 </p>
 
+> **Nimi Platform Adaptation (`io.github.nimiplatform.medikeep`)**
+>
+> - **Upstream:** https://github.com/afairgiant/MediKeep (Apache-2.0, baseline commit `1de6f270d880e8604e994a9cc1810822ea1b8372`, `v0.76.1`)
+> - **Nimi Fork:** https://github.com/nimiplatform/MediKeep (`nimi` branch)
+> - **Carriers:** `managed-web` (Nimi Desktop) + `web` (Hosted Web), `access_mode: guest-preview`, dev port `4436`
+> - **Architecture:** Local-first React + Vite + TypeScript personal & family medical records vault (`src/`) persisted in browser `localStorage` with portable JSON export/import, plus a strictly on-device (`local_only: true`) **Private Health Assistant** powered by Nimi Runtime.
+
 > **⚠️ IMPORTANT: Repository and Image Name Change**
 >
 > This project was formerly known as **Personal-Medical-Records-Keeper** and has been renamed to **MediKeep**.

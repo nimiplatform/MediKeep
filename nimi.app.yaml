@@ -1,0 +1,57 @@
+schema_version: 2
+app_id: io.github.nimiplatform.medikeep
+profile: standalone
+manifest_role: submitted-input
+carriers:
+  - managed-web
+  - web
+public_slug: medikeep
+routing_mode: spa
+surface_tone: auto
+access_mode: guest-preview
+locales:
+  en:
+    display_name: MediKeep
+    summary: Privacy-first local personal and family medical records vault with lab trend charts, medications, allergies, immunizations, printable emergency card, and strictly on-device Nimi AI health prep.
+  zh:
+    display_name: MediKeep 家庭健康档案
+    summary: 隐私优先的本地个人与家庭医疗健康档案，支持检验指标趋势图、用药、过敏、疫苗接种与可打印急救健康卡，并内置仅限本机运行的 Nimi AI 私密健康助手。
+app_access:
+  - runtime.consume
+ai_slots:
+  - slot_id: assistant
+    capability_contract: text.generate
+    label: Private Health Assistant
+    description: Strictly on-device lab result explainer, doctor visit prep brief builder, and medication & checkup checklist (informational only, never a medical diagnosis).
+    required: true
+    local_only: true
+    allowed_routes:
+      - local
+remote_access:
+  mode: direct
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4436
+  web:
+    command: pnpm run dev:web
+    local_port: 4436
+metadata:
+  icon: assets/icon.png
+  author: Alex Fair and MediKeep contributors; Nimi adaptation contributors
+  homepage_url: https://github.com/nimiplatform/MediKeep
+  support_url: https://github.com/nimiplatform/MediKeep/issues

@@ -145,7 +145,6 @@ dist/
 # Runtime directories
 /temp/
 
-.gitignore
 test_database.db-shm
 test_database.db-wal
 report.html
@@ -153,3 +152,11 @@ report.html
 audit/
 docs/superpowers/
 docs/research/
+
+# Nimi build and Vite cache outputs
+**/.vite/
+dist/
+dist-web/
+*.nimiapp
+.nimi/local/
+
