@@ -63,6 +63,7 @@ uploads/
 
 # Testing Scripts
 ./scripts/
+!/scripts/*.mjs
 
 
 # NPM
@@ -153,10 +154,15 @@ audit/
 docs/superpowers/
 docs/research/
 
-# Nimi build and Vite cache outputs
+# Nimi build and Electron outputs
 **/.vite/
 dist/
 dist-web/
+dist-electron/
+dist-electron-package/
+frontend/build/
+frontend/node_modules/
+.venv/
 *.nimiapp
 .nimi/local/
 
