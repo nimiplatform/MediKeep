@@ -143,10 +143,21 @@ export interface ClinicalSnapshot {
 
 export interface LiveHealthContext {
   readonly authenticated: boolean;
+  readonly user_id?: number | null;
   readonly app_version: string;
   readonly active_patient_id: number | null;
   readonly patients: readonly PatientListItem[];
   readonly snapshot: ClinicalSnapshot | null;
+}
+
+export class MediKeepContextHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'MediKeepContextHttpError';
+  }
 }
 
 export type HealthCopilotStreamResult =
@@ -200,7 +211,18 @@ export async function fetchLiveHealthContext(
     headers: { Accept: 'application/json' },
   });
   if (!resp.ok) {
-    throw new Error(`Unable to read live MediKeep SQLite context (HTTP ${resp.status}).`);
+    let detail = `Unable to read live MediKeep SQLite context (HTTP ${resp.status}).`;
+    try {
+      const payload = (await resp.json()) as { error?: string; detail?: string };
+      if (typeof payload?.error === 'string' && payload.error.trim()) {
+        detail = payload.error.trim();
+      } else if (typeof payload?.detail === 'string' && payload.detail.trim()) {
+        detail = payload.detail.trim();
+      }
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new MediKeepContextHttpError(resp.status, detail);
   }
   return (await resp.json()) as LiveHealthContext;
 }

@@ -17,6 +17,7 @@ import argparse
 import hmac
 import json
 import os
+import posixpath
 import signal
 import sqlite3
 import sys
@@ -387,7 +388,7 @@ class NimiMediKeepMiddleware:
         self.database_path = database_path
         self.static_dir = static_dir
 
-    def _resolve_authenticated_user(self, scope: dict[str, Any], db: Any) -> Any | None:
+    def _resolve_authenticated_user(self, scope: dict[str, Any], db: Any) -> tuple[Any | None, int, str]:
         from app.core.config import settings
         from app.core.utils.security import ACCESS_TOKEN_TYPE, decode_access_token
         from app.crud.user import user as user_crud
@@ -405,27 +406,45 @@ class NimiMediKeepMiddleware:
                     jar.load(cookie_header)
                     morsel = jar.get(settings.AUTH_COOKIE_NAME)
                     if morsel and morsel.value:
-                        token = morsel.value.strip()
+                        token = morsel.value.strip().strip('"')
                 except Exception:
                     token = None
 
         if not token:
-            return None
+            return None, 401, "Authentication required."
+
+        if len(token.split(".")) != 3:
+            return None, 401, "Authentication failed."
 
         try:
             payload = decode_access_token(token)
             username = payload.get("sub")
             token_type = payload.get("typ")
-            if not username or (token_type is not None and token_type != ACCESS_TOKEN_TYPE):
-                return None
+            if (
+                not isinstance(username, str)
+                or not username.strip()
+                or (token_type is not None and token_type != ACCESS_TOKEN_TYPE)
+            ):
+                return None, 401, "Authentication failed."
             db_user = user_crud.get_by_username(db, username=username)
             if db_user is None or not db_user.is_active:
-                return None
-            return db_user
+                return None, 401, "Authentication failed."
+
+            # Enforce session_version parity with app.api.deps._enforce_current_session
+            raw_sv = payload.get("sv", 0)
+            expected_sv = getattr(db_user, "session_version", 0)
+            if isinstance(raw_sv, bool) or raw_sv != expected_sv:
+                return None, 401, "Session has expired."
+
+            # Enforce forced-password-change lock parity with app.api.deps.get_current_user
+            if bool(getattr(db_user, "must_change_password", False)):
+                return None, 403, "Password change required before accessing this resource."
+
+            return db_user, 200, ""
         except jwt.PyJWTError:
-            return None
+            return None, 401, "Authentication failed."
         except Exception:
-            return None
+            return None, 401, "Authentication failed."
 
     async def _handle_nimi_api(self, scope: dict[str, Any], send: Any) -> None:
         from app.core.config import settings
@@ -467,13 +486,30 @@ class NimiMediKeepMiddleware:
 
             db = SessionLocal()
             try:
-                current_user = self._resolve_authenticated_user(scope, db)
+                current_user, auth_status, auth_error = self._resolve_authenticated_user(scope, db)
                 if current_user is None:
+                    if auth_status == 403:
+                        await _send_json(
+                            send,
+                            403,
+                            {
+                                "error": auth_error,
+                                "authenticated": False,
+                                "password_change_required": True,
+                                "user_id": None,
+                                "app_version": settings.VERSION,
+                                "patients": [],
+                                "active_patient_id": None,
+                                "snapshot": None,
+                            },
+                        )
+                        return
                     await _send_json(
                         send,
                         200,
                         {
                             "authenticated": False,
+                            "user_id": None,
                             "app_version": settings.VERSION,
                             "patients": [],
                             "active_patient_id": None,
@@ -518,6 +554,7 @@ class NimiMediKeepMiddleware:
                     200,
                     {
                         "authenticated": True,
+                        "user_id": current_user.id,
                         "app_version": settings.VERSION,
                         "active_patient_id": selected_patient.id if selected_patient else None,
                         "patients": patients_list,
@@ -529,20 +566,33 @@ class NimiMediKeepMiddleware:
             return
 
         if path == "/_nimi_api/integration/summary" and method == "GET":
-            requested_pid, pid_err = _parse_int_param(params, "patient_id")
-            if pid_err:
-                await _send_json(send, 400, {"error": pid_err})
-                return
-
             db = SessionLocal()
             try:
-                query = db.query(Patient).order_by(Patient.id.asc())
-                if requested_pid is not None:
-                    query = query.filter(Patient.id == requested_pid)
-                patients = query.all()
-                if requested_pid is not None and not patients:
-                    await _send_json(send, 404, {"error": "Patient not found."})
+                current_user, auth_status, auth_error = self._resolve_authenticated_user(scope, db)
+                if current_user is None:
+                    await _send_json(send, auth_status, {"error": auth_error})
                     return
+
+                requested_pid, pid_err = _parse_int_param(params, "patient_id")
+                if pid_err:
+                    await _send_json(send, 400, {"error": pid_err})
+                    return
+
+                access_service = PatientAccessService(db)
+                if requested_pid is not None:
+                    target_patient = db.query(Patient).filter(Patient.id == requested_pid).first()
+                    if target_patient is None:
+                        await _send_json(send, 404, {"error": "Patient not found."})
+                        return
+                    if not access_service.can_access_patient(current_user, target_patient, "view"):
+                        await _send_json(send, 403, {"error": "Access denied to requested patient."})
+                        return
+                    patients = [target_patient]
+                else:
+                    patients = sorted(
+                        access_service.get_accessible_patients(current_user, permission="view"),
+                        key=lambda p: p.id,
+                    )
 
                 patient_summaries = []
                 total_medications = 0
@@ -657,28 +707,53 @@ class NimiMediKeepMiddleware:
             return
 
         if path == "/_nimi_api/integration/medications" and method == "GET":
-            requested_pid, pid_err = _parse_int_param(params, "patient_id")
-            if pid_err:
-                await _send_json(send, 400, {"error": pid_err})
-                return
-
-            limit_val, limit_err = _parse_int_param(params, "limit")
-            if limit_err:
-                await _send_json(send, 400, {"error": limit_err})
-                return
-            effective_limit = min(limit_val or 50, 100)
-
-            status_filter = (params.get("status", [""])[0] or "").strip().lower()
-            allowed_statuses = {"", "active", "inactive", "on_hold", "completed", "cancelled", "stopped"}
-            if status_filter not in allowed_statuses:
-                await _send_json(send, 400, {"error": "Unsupported medication status filter."})
-                return
-
             db = SessionLocal()
             try:
-                query = db.query(Medication, Patient).join(Patient, Medication.patient_id == Patient.id)
+                current_user, auth_status, auth_error = self._resolve_authenticated_user(scope, db)
+                if current_user is None:
+                    await _send_json(send, auth_status, {"error": auth_error})
+                    return
+
+                requested_pid, pid_err = _parse_int_param(params, "patient_id")
+                if pid_err:
+                    await _send_json(send, 400, {"error": pid_err})
+                    return
+
+                limit_val, limit_err = _parse_int_param(params, "limit")
+                if limit_err:
+                    await _send_json(send, 400, {"error": limit_err})
+                    return
+                effective_limit = min(limit_val or 50, 100)
+
+                status_filter = (params.get("status", [""])[0] or "").strip().lower()
+                allowed_statuses = {"", "active", "inactive", "on_hold", "completed", "cancelled", "stopped"}
+                if status_filter not in allowed_statuses:
+                    await _send_json(send, 400, {"error": "Unsupported medication status filter."})
+                    return
+
+                access_service = PatientAccessService(db)
                 if requested_pid is not None:
-                    query = query.filter(Medication.patient_id == requested_pid)
+                    target_patient = db.query(Patient).filter(Patient.id == requested_pid).first()
+                    if target_patient is None:
+                        await _send_json(send, 404, {"error": "Patient not found."})
+                        return
+                    if not access_service.can_access_patient(current_user, target_patient, "view"):
+                        await _send_json(send, 403, {"error": "Access denied to requested patient."})
+                        return
+                    accessible_ids = [target_patient.id]
+                else:
+                    accessible = access_service.get_accessible_patients(current_user, permission="view")
+                    accessible_ids = [p.id for p in accessible]
+
+                if not accessible_ids:
+                    await _send_json(send, 200, {"count": 0, "medications": []})
+                    return
+
+                query = (
+                    db.query(Medication, Patient)
+                    .join(Patient, Medication.patient_id == Patient.id)
+                    .filter(Medication.patient_id.in_(accessible_ids))
+                )
                 if status_filter:
                     query = query.filter(Medication.status == status_filter)
                 rows = query.order_by(Medication.id.desc()).limit(effective_limit).all()
@@ -758,7 +833,8 @@ class NimiMediKeepMiddleware:
             )
             return
 
-        if path.startswith("/_nimi_api/"):
+        normalized_path = posixpath.normpath(path) if path else "/"
+        if path.startswith("/_nimi_api/") or normalized_path == "/_nimi_api" or normalized_path.startswith("/_nimi_api/"):
             await self._handle_nimi_api(scope, send)
             return
 
@@ -837,6 +913,10 @@ def main() -> None:
     parser.add_argument("--database-path", required=True)
     parser.add_argument("--static-dir", required=True)
     args = parser.parse_args()
+
+    if args.host not in ("127.0.0.1", "::1", "localhost"):
+        print(f"Refusing to bind MediKeep to non-loopback host: {args.host}", file=sys.stderr, flush=True)
+        sys.exit(2)
 
     host_key = os.environ.get("MEDIKEEP_NIMI_HOST_KEY", "")
     if not host_key:

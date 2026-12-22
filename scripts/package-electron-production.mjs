@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 import { prepareElectronIcons } from './app-icons.mjs';
+import { resolveStagedRuntimePaths, verifyPortablePythonRuntime } from './prepare-medikeep-runtime.mjs';
 import { build } from 'esbuild';
 
 const APP_EXECUTABLE_NAME = 'medikeep-nimi-shell';
@@ -133,7 +134,7 @@ try {
   await mkdir(path.dirname(nativeDestination), { recursive: true });
   await cp(nativePackageRoot, nativeDestination, { recursive: true, dereference: true, force: false });
 
-  // Stage real upstream MediKeep FastAPI + Alembic + shared data + built React/Mantine/CornerstoneJS frontend + .venv
+  // Stage real upstream MediKeep FastAPI + Alembic + shared data + built React/Mantine/CornerstoneJS frontend + portable standalone Python
   const medikeepRuntimeResource = path.join(stagingRoot, 'medikeep-runtime');
   await mkdir(path.join(medikeepRuntimeResource, 'frontend'), { recursive: true });
   await copyFile(
@@ -147,7 +148,7 @@ try {
 
   const skipPyCache = (sourcePath) => {
     const base = path.basename(sourcePath);
-    return base !== '__pycache__' && !base.endsWith('.pyc');
+    return base !== '__pycache__' && !base.endsWith('.pyc') && !base.endsWith('.pyo');
   };
 
   await cp(path.join(appRoot, 'app'), path.join(medikeepRuntimeResource, 'app'), {
@@ -183,14 +184,22 @@ try {
     filter: (sourcePath) => !sourcePath.endsWith('.map'),
   });
 
-  const venvSrc = path.join(appRoot, '.venv');
-  if (!existsSync(venvSrc)) {
-    throw new Error(`MediKeep Python virtual environment missing at ${venvSrc}. Run pnpm run build:medikeep-runtime first.`);
+  const { pythonDir: stagedPythonSrc, pythonExe: stagedPythonExe } = resolveStagedRuntimePaths(appRoot);
+  if (!existsSync(stagedPythonExe)) {
+    throw new Error(
+      `Portable MediKeep Python runtime missing at ${stagedPythonSrc}. Run pnpm run build:medikeep-runtime first.`,
+    );
   }
-  await cp(venvSrc, path.join(medikeepRuntimeResource, '.venv'), {
+  await cp(stagedPythonSrc, path.join(medikeepRuntimeResource, 'python'), {
     recursive: true,
     dereference: true,
-    filter: skipPyCache,
+    filter: (sourcePath) => {
+      const base = path.basename(sourcePath);
+      if (base === '__pycache__' || base.endsWith('.pyc') || base.endsWith('.pyo') || base.endsWith('.map')) {
+        return false;
+      }
+      return true;
+    },
   });
 
   await mkdir(packagerTempRoot, { recursive: true });
@@ -259,6 +268,15 @@ try {
     ? path.join(expectedPackageRoot, `${APP_EXECUTABLE_NAME}.app`, 'Contents', 'Resources')
     : path.join(expectedPackageRoot, 'resources');
   await assertCleanAppBundle(resourcesRoot);
+  const packagedRuntimeRoot = path.join(resourcesRoot, 'medikeep-runtime');
+  const packagedPythonRoot = path.join(packagedRuntimeRoot, 'python');
+  const packagedPythonCheck = verifyPortablePythonRuntime(packagedPythonRoot, {
+    projectRoot: packagedRuntimeRoot,
+    packaged: true,
+  });
+  process.stdout.write(
+    `[nimi-app] Verified packaged portable Python: ${packagedPythonCheck.python} (SQLite ${packagedPythonCheck.sqlite}, FastAPI ${packagedPythonCheck.fastapi}, Alembic ${packagedPythonCheck.alembic}, tables=${packagedPythonCheck.tables_count})\n`,
+  );
   packageCompleted = true;
   process.stdout.write(`[nimi-app] Electron production package: ${expectedPackageRoot}\n`);
 } finally {
@@ -340,6 +358,14 @@ async function assertCleanAppBundle(resourcesRoot) {
         throw new Error(`Unexpected contaminated payload entry in Electron bundle: ${entryPath}`);
       }
     }
+  }
+  if (MACOS_BUILD) {
+    const macNativeFiles = await listTreePaths(path.join(resourcesRoot, 'nimi-native', 'protected-local'));
+    if (!macNativeFiles.some((entryPath) => entryPath.endsWith('.node'))) {
+      throw new Error('Missing macOS protected native addon (.node) in resources/nimi-native/protected-local.');
+    }
+  } else if (!unpackedPaths.some((entryPath) => entryPath.endsWith('.node'))) {
+    throw new Error('Missing Windows protected native addon (.node) in resources/app.asar.unpacked.');
   }
 }
 

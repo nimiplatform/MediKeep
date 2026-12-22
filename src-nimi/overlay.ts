@@ -1,3 +1,4 @@
+import type { NimiShellElement } from '@nimiplatform/app-shell';
 import {
   fetchLiveHealthContext,
   runHealthCopilotStream,
@@ -6,6 +7,11 @@ import {
   type HealthCopilotMode,
   type LiveHealthContext,
 } from './health-copilot.js';
+import {
+  createCopilotPhiSessionController,
+  installAuthFetchObserver,
+  SIGNED_OUT_SUMMARY,
+} from './phi-session.js';
 import { initNimiShellForMediKeep } from './shell-bootstrap.js';
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
@@ -35,7 +41,7 @@ function normalizeImageMime(rawType: string): DocumentImageMime | null {
   return null;
 }
 
-function mountHealthCopilotDrawer(): void {
+function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
   if (document.getElementById('medikeep-nimi-copilot-root')) {
     return;
   }
@@ -158,8 +164,6 @@ function mountHealthCopilotDrawer(): void {
   document.body.append(root);
 
   let mode: HealthCopilotMode = 'labs';
-  let latestContext: LiveHealthContext | null = null;
-  let selectedPatientId: number | null = null;
   let activeAbort: AbortController | null = null;
 
   const setNotice = (message: string | null, isError = false) => {
@@ -173,6 +177,98 @@ function mountHealthCopilotDrawer(): void {
     noticeBox.textContent = message;
     noticeBox.classList.toggle('mk-nimi-notice-error', isError);
   };
+
+  const renderContextSummary = (ctx: LiveHealthContext) => {
+    patientSelect.replaceChildren();
+    if (!ctx.authenticated) {
+      patientSelect.hidden = true;
+      summaryBox.textContent = SIGNED_OUT_SUMMARY;
+      return;
+    }
+
+    if (ctx.patients.length > 0) {
+      patientSelect.hidden = false;
+      for (const p of ctx.patients) {
+        const opt = createEl('option', undefined, p.display_name);
+        opt.value = String(p.id);
+        if (p.id === ctx.active_patient_id) {
+          opt.selected = true;
+        }
+        patientSelect.append(opt);
+      }
+    } else {
+      patientSelect.hidden = true;
+    }
+
+    if (!ctx.snapshot) {
+      summaryBox.textContent = 'Signed in to MediKeep — create a patient profile to ground AI assistance in live SQLite records.';
+      return;
+    }
+
+    const { patient, counts } = ctx.snapshot;
+    summaryBox.textContent =
+      `${patient.display_name} · ${counts.active_medications} active meds (${counts.medications} total) · ${counts.active_conditions} active conditions · ${counts.allergies} allergies · ${counts.lab_results} lab results · ${counts.vitals} vitals`;
+  };
+
+  const closeDrawer = () => {
+    activeAbort?.abort();
+    activeAbort = null;
+    backdrop.hidden = true;
+  };
+
+  const phiController = createCopilotPhiSessionController({
+    abortActive: () => {
+      activeAbort?.abort();
+      activeAbort = null;
+      runBtn.disabled = false;
+      ocrBtn.disabled = false;
+      cancelBtn.hidden = true;
+    },
+    clearOutput: () => {
+      outputBox.textContent = '';
+      outputBox.hidden = true;
+      copyBtn.hidden = true;
+    },
+    clearPrompt: () => {
+      promptInput.value = '';
+      ocrFileInput.value = '';
+    },
+    clearPatients: () => {
+      patientSelect.replaceChildren();
+      patientSelect.hidden = true;
+    },
+    setSummary: (text: string) => {
+      summaryBox.textContent = text;
+    },
+    setNotice,
+    closeDrawer,
+    renderContext: renderContextSummary,
+  });
+
+  if (shell) {
+    shell.addEventListener('nimi:scope-change', (event) => {
+      phiController.handleShellScopeChange(event.detail);
+    });
+    shell.addEventListener('nimi:revoked', () => {
+      phiController.handleShellRevoked();
+    });
+    shell.addEventListener('nimi:disconnected', (event) => {
+      phiController.handleShellDisconnected(event.detail);
+    });
+  }
+
+  installAuthFetchObserver(window, (kind) => {
+    phiController.handleMediKeepAuthTransition(kind);
+  });
+
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || (event.key === 'medapp_sessionTimeoutMinutes' && !event.newValue)) {
+      phiController.handleMediKeepAuthTransition('logout');
+    }
+  });
+  window.addEventListener('medikeep:auth-changed', () => {
+    phiController.handleMediKeepAuthTransition('account-switch');
+  });
 
   const renderPresets = () => {
     presetsRow.replaceChildren();
@@ -232,61 +328,26 @@ function mountHealthCopilotDrawer(): void {
     btn.addEventListener('click', () => applyMode(id));
   }
 
-  const renderContextSummary = (ctx: LiveHealthContext) => {
-    patientSelect.replaceChildren();
-    if (!ctx.authenticated) {
-      patientSelect.hidden = true;
-      summaryBox.textContent =
-        'Sign in to your local MediKeep vault to load live SQLite patient records automatically (you can still paste text or scan a local lab/Rx image below).';
-      return;
-    }
-
-    if (ctx.patients.length > 0) {
-      patientSelect.hidden = false;
-      for (const p of ctx.patients) {
-        const opt = createEl('option', undefined, p.display_name);
-        opt.value = String(p.id);
-        if (p.id === ctx.active_patient_id) {
-          opt.selected = true;
-        }
-        patientSelect.append(opt);
-      }
-    } else {
-      patientSelect.hidden = true;
-    }
-
-    if (!ctx.snapshot) {
-      summaryBox.textContent = 'Signed in to MediKeep — create a patient profile to ground AI assistance in live SQLite records.';
-      return;
-    }
-
-    const { patient, counts } = ctx.snapshot;
-    summaryBox.textContent =
-      `${patient.display_name} · ${counts.active_medications} active meds (${counts.medications} total) · ${counts.active_conditions} active conditions · ${counts.allergies} allergies · ${counts.lab_results} lab results · ${counts.vitals} vitals`;
-  };
-
   const loadContext = async (patientId?: number | null) => {
     summaryBox.textContent = 'Reading live MediKeep SQLite context...';
     try {
       const ctx = await fetchLiveHealthContext(patientId);
-      latestContext = ctx;
-      selectedPatientId = ctx.active_patient_id;
-      renderContextSummary(ctx);
+      phiController.applyLoadedContext(ctx);
     } catch (error) {
-      summaryBox.textContent = error instanceof Error ? error.message : 'Unable to reach local MediKeep SQLite service.';
+      phiController.handleContextError(error);
     }
   };
 
   patientSelect.addEventListener('change', () => {
     const parsed = Number.parseInt(patientSelect.value, 10);
     if (Number.isInteger(parsed) && parsed > 0) {
-      selectedPatientId = parsed;
+      phiController.setSelectedPatientId(parsed);
       void loadContext(parsed);
     }
   });
 
   refreshBtn.addEventListener('click', () => {
-    void loadContext(selectedPatientId);
+    void loadContext(phiController.getSelectedPatientId());
   });
 
   ocrBtn.addEventListener('click', () => {
@@ -304,9 +365,18 @@ function mountHealthCopilotDrawer(): void {
     }
     setNotice('Extracting text strictly on-device via optional Nimi OCR slot...');
     ocrBtn.disabled = true;
+    const ocrAbort = new AbortController();
+    activeAbort = ocrAbort;
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const result = await runMedicalDocumentOcr({ fileBytes: bytes, mimeType });
+      const result = await runMedicalDocumentOcr({
+        fileBytes: bytes,
+        mimeType,
+        signal: ocrAbort.signal,
+      });
+      if (ocrAbort.signal.aborted) {
+        return;
+      }
       if (result.status === 'completed') {
         const prefix = promptInput.value.trim() ? `${promptInput.value.trim()}\n\n` : '';
         promptInput.value = `${prefix}Extracted document text (review for accuracy):\n${result.text}`;
@@ -319,8 +389,13 @@ function mountHealthCopilotDrawer(): void {
         setNotice(result.message, true);
       }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Local document OCR failed.', true);
+      if (!ocrAbort.signal.aborted) {
+        setNotice(error instanceof Error ? error.message : 'Local document OCR failed.', true);
+      }
     } finally {
+      if (activeAbort === ocrAbort) {
+        activeAbort = null;
+      }
       ocrBtn.disabled = false;
     }
   });
@@ -339,9 +414,10 @@ function mountHealthCopilotDrawer(): void {
   runBtn.addEventListener('click', async () => {
     if (activeAbort) return;
     setNotice(null);
-    if (!latestContext) {
-      await loadContext(selectedPatientId);
-    }
+
+    // Always re-verify live MediKeep session context before sending any clinical prompt
+    // so logged-out or switched accounts can never ground AI output on stale PHI.
+    await loadContext(phiController.getSelectedPatientId());
 
     const controller = new AbortController();
     activeAbort = controller;
@@ -355,12 +431,18 @@ function mountHealthCopilotDrawer(): void {
       const result = await runHealthCopilotStream({
         mode,
         prompt: promptInput.value,
-        context: latestContext,
+        context: phiController.getLatestContext(),
         signal: controller.signal,
         onDelta: (text) => {
-          outputBox.textContent = text;
+          if (!controller.signal.aborted) {
+            outputBox.textContent = text;
+          }
         },
       });
+
+      if (controller.signal.aborted) {
+        return;
+      }
 
       if (result.status === 'completed') {
         outputBox.textContent = result.text;
@@ -376,9 +458,13 @@ function mountHealthCopilotDrawer(): void {
         setNotice(result.message, true);
       }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Local AI request failed.', true);
+      if (!controller.signal.aborted) {
+        setNotice(error instanceof Error ? error.message : 'Local AI request failed.', true);
+      }
     } finally {
-      activeAbort = null;
+      if (activeAbort === controller) {
+        activeAbort = null;
+      }
       runBtn.disabled = false;
       cancelBtn.hidden = true;
     }
@@ -392,14 +478,8 @@ function mountHealthCopilotDrawer(): void {
     backdrop.hidden = false;
     setNotice(null);
     applyMode(mode);
-    void loadContext(selectedPatientId);
+    void loadContext(phiController.getSelectedPatientId());
     promptInput.focus();
-  };
-
-  const closeDrawer = () => {
-    activeAbort?.abort();
-    activeAbort = null;
-    backdrop.hidden = true;
   };
 
   fab.addEventListener('click', openDrawer);
@@ -426,12 +506,14 @@ function boot(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined' || window.self !== window.top) {
     return;
   }
-  initNimiShellForMediKeep();
-  mountHealthCopilotDrawer();
+  const shell = initNimiShellForMediKeep();
+  mountHealthCopilotDrawer(shell);
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', boot, { once: true });
-} else {
-  boot();
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
 }

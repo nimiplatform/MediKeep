@@ -23,6 +23,7 @@ export interface MediKeepBackendOptions {
   readonly packaged: boolean;
   readonly pythonBin?: string;
   readonly injectNimiOverlay?: boolean;
+  readonly developmentOrigin?: string;
 }
 
 export interface MediKeepReadyState {
@@ -50,12 +51,109 @@ const FORWARDED_REQUEST_HEADERS = [
 const GRACEFUL_STOP_TIMEOUT_MS = 2_500;
 const FORCE_KILL_WAIT_MS = 1_500;
 
+export const MEDIKEEP_PRODUCTION_CORS_ORIGIN = 'https://medikeep.invalid';
+
+function normalizeApiPathname(pathname: string): string {
+  try {
+    return path.posix.normalize(decodeURIComponent(pathname)).toLowerCase();
+  } catch {
+    const partiallyDecoded = pathname.replace(/%[0-9a-f]{2}/giu, (match) => {
+      const code = Number.parseInt(match.slice(1), 16);
+      return code < 0x80 ? String.fromCharCode(code) : match;
+    });
+    return path.posix.normalize(partiallyDecoded).toLowerCase();
+  }
+}
+
 export function isMediKeepInternalApiPath(pathname: string): boolean {
-  return pathname.startsWith('/_nimi_api/');
+  const normalized = normalizeApiPathname(pathname);
+  return normalized === '/_nimi_api' || normalized.startsWith('/_nimi_api/');
+}
+
+export function isMediKeepIntegrationApiPath(pathname: string): boolean {
+  const normalized = normalizeApiPathname(pathname);
+  return normalized === '/_nimi_api/integration' || normalized.startsWith('/_nimi_api/integration/');
 }
 
 export function isMediKeepApiPath(pathname: string): boolean {
-  return pathname.startsWith('/api/') || pathname === '/api' || isMediKeepInternalApiPath(pathname);
+  const normalized = normalizeApiPathname(pathname);
+  return normalized === '/api' || normalized.startsWith('/api/') || isMediKeepInternalApiPath(pathname);
+}
+
+export function resolveMediKeepCorsAllowedOrigins(
+  packaged: boolean,
+  developmentOrigin?: string,
+): string {
+  if (packaged) {
+    return MEDIKEEP_PRODUCTION_CORS_ORIGIN;
+  }
+  const origins = [MEDIKEEP_PRODUCTION_CORS_ORIGIN];
+  const trimmedDev = developmentOrigin?.trim() ?? '';
+  if (trimmedDev && !origins.includes(trimmedDev)) {
+    origins.push(trimmedDev);
+  }
+  return origins.join(',');
+}
+
+export function buildMediKeepChildEnv(params: {
+  readonly packaged: boolean;
+  readonly developmentOrigin?: string;
+  readonly dbPath: string;
+  readonly secretKey: string;
+  readonly uploadsDir: string;
+  readonly backupsDir: string;
+  readonly trashDir: string;
+  readonly logsDir: string;
+  readonly staticDir: string;
+  readonly hostKey: string;
+  readonly injectNimiOverlay: boolean;
+  readonly baseEnv?: NodeJS.ProcessEnv;
+}): NodeJS.ProcessEnv {
+  const sourceEnv = params.baseEnv ?? process.env;
+  const env: NodeJS.ProcessEnv = {
+    PATH: '',
+    LANG: 'en_US.UTF-8',
+    NO_PROXY: '127.0.0.1,localhost',
+    no_proxy: '127.0.0.1,localhost',
+    DATABASE_URL: toSqliteUrl(params.dbPath),
+    SECRET_KEY: params.secretKey,
+    UPLOAD_DIR: params.uploadsDir,
+    BACKUP_DIR: params.backupsDir,
+    TRASH_DIR: params.trashDir,
+    LOG_DIR: params.logsDir,
+    STATIC_DIR: params.staticDir,
+    LOG_LEVEL: 'WARNING',
+    DEBUG: 'False',
+    ENABLE_API_DOCS: 'False',
+    ENABLE_SSL: 'False',
+    AUTH_COOKIE_SECURE: 'False',
+    ALLOW_USER_REGISTRATION: 'True',
+    RELEASE_CHECK_ENABLED: 'False',
+    WHATS_NEW_POPUP_ENABLED: 'False',
+    ENABLE_SEQUENCE_MONITORING: 'False',
+    SEQUENCE_CHECK_ON_STARTUP: 'False',
+    CORS_ALLOWED_ORIGINS: resolveMediKeepCorsAllowedOrigins(params.packaged, params.developmentOrigin),
+    MEDIKEEP_NIMI_HOST_KEY: params.hostKey,
+    MEDIKEEP_NIMI_INJECT_OVERLAY: params.injectNimiOverlay ? '1' : '0',
+    MEDIKEEP_WATCH_STDIN: '1',
+  };
+
+  for (const key of ['HOME', 'USERPROFILE', 'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR', 'TZ'] as const) {
+    const val = sourceEnv[key];
+    if (val !== undefined) {
+      env[key] = val;
+    }
+  }
+
+  // Strictly scrub any PYTHON* or VIRTUAL_ENV variables; isolated mode (-I -X utf8 -u)
+  // governs encoding, buffering, and site-packages resolution.
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith('PYTHON') || key.toUpperCase() === 'VIRTUAL_ENV') {
+      delete env[key];
+    }
+  }
+
+  return env;
 }
 
 export function resolveMediKeepPythonPath(
@@ -63,27 +161,37 @@ export function resolveMediKeepPythonPath(
   packaged: boolean,
   explicitBin?: string,
 ): string {
+  const win = process.platform === 'win32';
+  const candidateRelPaths = win
+    ? [path.join('python', 'python.exe')]
+    : [path.join('python', 'bin', 'python3.12'), path.join('python', 'bin', 'python3')];
+  if (packaged) {
+    for (const rel of candidateRelPaths) {
+      const packagedPython = path.join(process.resourcesPath, 'medikeep-runtime', rel);
+      if (existsSync(packagedPython)) {
+        return packagedPython;
+      }
+    }
+    throw new Error(
+      `Packaged portable MediKeep Python runtime not found under ${path.join(process.resourcesPath, 'medikeep-runtime', 'python')}.`,
+    );
+  }
   if (explicitBin && existsSync(explicitBin)) {
     return explicitBin;
   }
-  const envBin = process.env.MEDIKEEP_VENV_PYTHON?.trim();
+  const envBin = process.env.MEDIKEEP_PYTHON_RUNTIME_BIN?.trim();
   if (envBin && existsSync(envBin)) {
     return envBin;
   }
-  const win = process.platform === 'win32';
-  const relPython = win ? path.join('.venv', 'Scripts', 'python.exe') : path.join('.venv', 'bin', 'python');
-  if (packaged) {
-    const packagedPython = path.join(process.resourcesPath, 'medikeep-runtime', relPython);
-    if (existsSync(packagedPython)) {
-      return packagedPython;
+  const stagedRoot = path.join(appRoot, '.nimi', 'local', 'medikeep-runtime');
+  for (const rel of candidateRelPaths) {
+    const stagedPython = path.join(stagedRoot, rel);
+    if (existsSync(stagedPython)) {
+      return stagedPython;
     }
   }
-  const devVenvPython = path.join(appRoot, relPython);
-  if (existsSync(devVenvPython)) {
-    return devVenvPython;
-  }
   throw new Error(
-    `MediKeep Python .venv not found at ${devVenvPython}. Run "pnpm run build:medikeep-runtime" first.`,
+    `Portable MediKeep Python runtime not found under ${path.join(stagedRoot, 'python')}. Run "pnpm run build:medikeep-runtime" first.`,
   );
 }
 
@@ -303,48 +411,28 @@ export class MediKeepBackend {
     const port = await allocateLoopbackPort();
     this.lifetime.signal.throwIfAborted();
 
-    const env: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH,
-      HOME: process.env.HOME,
-      USERPROFILE: process.env.USERPROFILE,
-      SYSTEMROOT: process.env.SYSTEMROOT,
-      TEMP: process.env.TEMP,
-      TMP: process.env.TMP,
-      TMPDIR: process.env.TMPDIR,
-      TZ: process.env.TZ,
-      LANG: 'en_US.UTF-8',
-      PYTHONUTF8: '1',
-      PYTHONUNBUFFERED: '1',
-      PYTHONNOUSERSITE: '1',
-      PYTHONPATH: projectRoot,
-      NO_PROXY: '127.0.0.1,localhost',
-      no_proxy: '127.0.0.1,localhost',
-      DATABASE_URL: toSqliteUrl(this.dbPath),
-      SECRET_KEY: secretKey,
-      UPLOAD_DIR: uploadsDir,
-      BACKUP_DIR: backupsDir,
-      TRASH_DIR: trashDir,
-      LOG_DIR: logsDir,
-      STATIC_DIR: staticDir,
-      LOG_LEVEL: 'WARNING',
-      DEBUG: 'False',
-      ENABLE_API_DOCS: 'False',
-      ENABLE_SSL: 'False',
-      AUTH_COOKIE_SECURE: 'False',
-      ALLOW_USER_REGISTRATION: 'True',
-      RELEASE_CHECK_ENABLED: 'False',
-      WHATS_NEW_POPUP_ENABLED: 'False',
-      ENABLE_SEQUENCE_MONITORING: 'False',
-      SEQUENCE_CHECK_ON_STARTUP: 'False',
-      CORS_ALLOWED_ORIGINS: 'https://medikeep.invalid,http://127.0.0.1:4436',
-      MEDIKEEP_NIMI_HOST_KEY: this.hostKey,
-      MEDIKEEP_NIMI_INJECT_OVERLAY: this.options.injectNimiOverlay === false ? '0' : '1',
-      MEDIKEEP_WATCH_STDIN: '1',
-    };
+    const env = buildMediKeepChildEnv({
+      packaged: this.options.packaged,
+      developmentOrigin: this.options.developmentOrigin,
+      dbPath: this.dbPath,
+      secretKey,
+      uploadsDir,
+      backupsDir,
+      trashDir,
+      logsDir,
+      staticDir,
+      hostKey: this.hostKey,
+      injectNimiOverlay: this.options.injectNimiOverlay !== false,
+    });
 
     const child = spawn(
       pythonBin,
       [
+        '-I',
+        '-B',
+        '-X',
+        'utf8',
+        '-u',
         serverScript,
         '--host',
         '127.0.0.1',
@@ -491,6 +579,20 @@ export class MediKeepBackend {
     forwardedOrigin: string,
     cookieHeaderOverride?: string,
   ): Promise<Response> {
+    if (isMediKeepIntegrationApiPath(pathname)) {
+      return Response.json(
+        { detail: 'Forbidden: integration endpoints are restricted to the main process.' },
+        {
+          status: 403,
+          headers: {
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "sandbox; default-src 'none'",
+          },
+        },
+      );
+    }
+
     const { port } = await this.ready;
     const signal = AbortSignal.any([request.signal, this.lifetime.signal]);
     signal.throwIfAborted();

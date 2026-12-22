@@ -21,6 +21,8 @@ export interface RecordsBackendClient {
   ): Promise<Response>;
 }
 
+export type RecordsSessionCookieProvider = () => Promise<string | null> | string | null;
+
 export const MEDIKEEP_RECORDS_INTEGRATION_ID = 'io.github.nimiplatform.medikeep.records.v1';
 
 const ALLOWED_MEDICATION_STATUSES = new Set([
@@ -120,6 +122,7 @@ export class RecordsCompanion {
   constructor(
     private readonly integration: RecordsIntegrationClient,
     private readonly backend: RecordsBackendClient,
+    private readonly getSessionCookieHeader: RecordsSessionCookieProvider,
   ) {}
 
   getTargetRef(): string | undefined {
@@ -169,13 +172,24 @@ export class RecordsCompanion {
     }
   }
 
+  private async requireAuthenticatedCookieHeader(): Promise<string> {
+    const rawCookie = await this.getSessionCookieHeader();
+    const cookieHeader = typeof rawCookie === 'string' ? rawCookie.trim() : '';
+    if (!cookieHeader) {
+      throw new Error('MEDIKEEP_REQUEST_401');
+    }
+    return cookieHeader;
+  }
+
   async executeOperation(
     operation: RecordsOperationName,
     rawInputJson: string,
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    const input = parseJsonObjectInput(rawInputJson);
     signal.throwIfAborted();
+    const cookieHeader = await this.requireAuthenticatedCookieHeader();
+    signal.throwIfAborted();
+    const input = parseJsonObjectInput(rawInputJson);
     await this.backend.waitForReady();
 
     switch (operation) {
@@ -189,8 +203,15 @@ export class RecordsCompanion {
         const search = params.toString() ? `?${params.toString()}` : '';
         const response = await this.backend.apiRequest('/_nimi_api/integration/summary', search, {
           method: 'GET',
+          headers: { Cookie: cookieHeader },
           signal,
         });
+        if (response.status === 401) {
+          throw new Error('MEDIKEEP_REQUEST_401');
+        }
+        if (response.status === 403) {
+          throw new Error('MEDIKEEP_REQUEST_403');
+        }
         if (response.status === 404) {
           throw new Error('MEDIKEEP_PATIENT_NOT_FOUND');
         }
@@ -227,8 +248,18 @@ export class RecordsCompanion {
 
         const response = await this.backend.apiRequest('/_nimi_api/integration/medications', search, {
           method: 'GET',
+          headers: { Cookie: cookieHeader },
           signal,
         });
+        if (response.status === 401) {
+          throw new Error('MEDIKEEP_REQUEST_401');
+        }
+        if (response.status === 403) {
+          throw new Error('MEDIKEEP_REQUEST_403');
+        }
+        if (response.status === 404) {
+          throw new Error('MEDIKEEP_PATIENT_NOT_FOUND');
+        }
         if (response.status === 400) {
           throw new Error('MEDIKEEP_INVALID_INPUT');
         }

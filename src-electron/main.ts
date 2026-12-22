@@ -3,7 +3,7 @@ import { existsSync, statSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, Menu, net, protocol, session, webContents } from 'electron';
 import { configureNimiElectronAppHostProfile } from '@nimiplatform/kit/shell/electron/host-profile';
-import { isMediKeepApiPath, MediKeepBackend } from './backend.js';
+import { isMediKeepApiPath, isMediKeepIntegrationApiPath, MediKeepBackend } from './backend.js';
 import { RecordsCompanion } from './records-companion.js';
 
 declare const __NIMI_ELECTRON_PRODUCTION__: boolean;
@@ -50,6 +50,7 @@ const rendererUrl = developmentRendererUrl || productionRendererUrl;
 const allowedRendererUrls = [rendererUrl];
 
 const QUIT_CLEANUP_TIMEOUT_MS = 4_500;
+const AUTH_COOKIE_NAME = 'medapp_session';
 let resettingRenderer = false;
 let quitting = false;
 let quitCleanupStarted = false;
@@ -111,6 +112,24 @@ function assertSameOriginRequest(request: Request, rendererOrigin: string): bool
     return false;
   }
   return true;
+}
+
+async function getAuthenticatedMediKeepCookieHeader(originUrl: string): Promise<string | null> {
+  const stored = await session.defaultSession.cookies.get({
+    url: originUrl,
+    name: AUTH_COOKIE_NAME,
+  });
+  const cookie = stored.find((entry) => entry.name === AUTH_COOKIE_NAME);
+  const value = cookie?.value?.trim().replace(/^"|"$/gu, '') ?? '';
+  if (!value || value === 'deleted') {
+    return null;
+  }
+  return `${AUTH_COOKIE_NAME}=${value}`;
+}
+
+async function clearMediKeepSessionCookies(originUrl: string): Promise<void> {
+  await session.defaultSession.cookies.remove(originUrl, AUTH_COOKIE_NAME).catch(() => {});
+  await session.defaultSession.cookies.remove(`${originUrl}/`, AUTH_COOKIE_NAME).catch(() => {});
 }
 
 async function buildProtocolCookieHeader(url: string, requestCookie: string | null): Promise<string> {
@@ -177,13 +196,15 @@ async function persistProtocolSetCookies(originUrl: string, headers: Headers): P
         }
       }
     }
-    if (remove || value === '' || value === 'deleted') {
+    const unquotedValue = value.replace(/^"|"$/gu, '');
+    if (remove || unquotedValue === '' || unquotedValue === 'deleted') {
       await session.defaultSession.cookies.remove(originUrl, name).catch(() => {});
+      await session.defaultSession.cookies.remove(`${originUrl}/`, name).catch(() => {});
     } else {
       await session.defaultSession.cookies.set({
         url: originUrl,
         name,
-        value,
+        value: unquotedValue,
         path: cookiePath,
         httpOnly,
         secure: originUrl.startsWith('https://') ? secure : false,
@@ -199,11 +220,15 @@ void app.whenReady().then(async () => {
     app.dock?.setIcon(windowIcon);
   }
 
+  const renderer = new URL(rendererUrl);
+  const overlayBaseDir = path.join(appRoot, 'dist', 'renderer');
+
   backend = new MediKeepBackend({
     appRoot,
     userDataDir: app.getPath('userData'),
     packaged: IS_PRODUCTION_BUNDLE,
     injectNimiOverlay: true,
+    developmentOrigin: IS_PRODUCTION_BUNDLE ? undefined : (developmentRendererUrl || undefined),
   });
   void backend.waitForReady().then(
     ({ health }) => {
@@ -227,7 +252,11 @@ void app.whenReady().then(async () => {
       if (!backend) {
         return;
       }
-      const nextCompanion = new RecordsCompanion(services.integration, backend);
+      const nextCompanion = new RecordsCompanion(
+        services.integration,
+        backend,
+        () => getAuthenticatedMediKeepCookieHeader(renderer.origin),
+      );
       companion = nextCompanion;
       void nextCompanion.serve().catch((error: unknown) => {
         process.stderr.write(
@@ -235,15 +264,13 @@ void app.whenReady().then(async () => {
         );
       });
     },
+    // Unconditional PHI/session teardown on any invalidation (never gate on cause?.retryable).
     onSessionInvalidated: () => {
       companion?.stop();
       companion = undefined;
-      resetAccountScopedRenderer();
+      resetAccountScopedRenderer(renderer.origin);
     },
   });
-
-  const renderer = new URL(rendererUrl);
-  const overlayBaseDir = path.join(appRoot, 'dist', 'renderer');
 
   protocol.handle(renderer.protocol.slice(0, -1), async (request) => {
     const url = new URL(request.url);
@@ -261,6 +288,21 @@ void app.whenReady().then(async () => {
         return net.fetch(pathToFileURL(overlayFile).href);
       }
       return new Response(null, { status: 404 });
+    }
+
+    // Integration endpoints are main-process-only; block all renderer access with 403.
+    if (isMediKeepIntegrationApiPath(url.pathname)) {
+      return Response.json(
+        { detail: 'Forbidden: integration endpoints are restricted to the main process.' },
+        {
+          status: 403,
+          headers: {
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "sandbox; default-src 'none'",
+          },
+        },
+      );
     }
 
     if (isMediKeepApiPath(url.pathname)) {
@@ -286,6 +328,9 @@ void app.whenReady().then(async () => {
         cookieHeader || undefined,
       );
       await persistProtocolSetCookies(renderer.origin, response.headers);
+      if (url.pathname === '/api/v1/auth/logout' || url.pathname === '/api/v1/auth/logout/') {
+        await clearMediKeepSessionCookies(renderer.origin);
+      }
       return response;
     } catch (error) {
       process.stderr.write(`[medikeep-proxy] ${error instanceof Error ? error.message : String(error)}\n`);
@@ -337,22 +382,37 @@ app.on('before-quit', (event) => {
   });
 });
 
-function resetAccountScopedRenderer(): void {
+function resetAccountScopedRenderer(rendererOrigin: string): void {
+  const clearAccountState = async (): Promise<void> => {
+    await clearMediKeepSessionCookies(rendererOrigin);
+    await session.defaultSession.clearStorageData({
+      origin: rendererOrigin,
+      storages: ['cookies', 'localstorage', 'cachestorage'],
+    }).catch(() => {});
+  };
+
   const windows = BrowserWindow.getAllWindows();
   if (quitting || windows.length === 0) {
+    void clearAccountState();
     return;
   }
   resettingRenderer = true;
-  try {
-    for (const win of windows) {
-      win.destroy();
-    }
-    void createMainWindow().catch((error: unknown) => {
-      process.stderr.write(`[nimi-app-session-reset] ${error instanceof Error ? error.message : String(error)}\n`);
-    });
-  } finally {
-    resettingRenderer = false;
+  for (const win of windows) {
+    win.destroy();
   }
+  void clearAccountState()
+    .then(() => {
+      if (!quitting) {
+        return createMainWindow();
+      }
+      return undefined;
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(`[nimi-app-session-reset] ${error instanceof Error ? error.message : String(error)}\n`);
+    })
+    .finally(() => {
+      resettingRenderer = false;
+    });
 }
 
 async function createMainWindow(): Promise<void> {
