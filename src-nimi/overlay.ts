@@ -8,6 +8,7 @@ import {
   type LiveHealthContext,
 } from './health-copilot.js';
 import {
+  attachCopilotPhiShellLifecycle,
   createCopilotPhiSessionController,
   installAuthFetchObserver,
   SIGNED_OUT_SUMMARY,
@@ -165,6 +166,7 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
 
   let mode: HealthCopilotMode = 'labs';
   let activeAbort: AbortController | null = null;
+  let contextRequestSeq = 0;
 
   const setNotice = (message: string | null, isError = false) => {
     if (!message) {
@@ -213,6 +215,9 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
   const closeDrawer = () => {
     activeAbort?.abort();
     activeAbort = null;
+    runBtn.disabled = false;
+    ocrBtn.disabled = false;
+    cancelBtn.hidden = true;
     backdrop.hidden = true;
   };
 
@@ -245,17 +250,7 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
     renderContext: renderContextSummary,
   });
 
-  if (shell) {
-    shell.addEventListener('nimi:scope-change', (event) => {
-      phiController.handleShellScopeChange(event.detail);
-    });
-    shell.addEventListener('nimi:revoked', () => {
-      phiController.handleShellRevoked();
-    });
-    shell.addEventListener('nimi:disconnected', (event) => {
-      phiController.handleShellDisconnected(event.detail);
-    });
-  }
+  attachCopilotPhiShellLifecycle(shell, phiController);
 
   installAuthFetchObserver(window, (kind) => {
     phiController.handleMediKeepAuthTransition(kind);
@@ -328,13 +323,22 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
     btn.addEventListener('click', () => applyMode(id));
   }
 
-  const loadContext = async (patientId?: number | null) => {
+  const loadContext = async (patientId?: number | null): Promise<boolean> => {
+    const requestEpoch = phiController.getAccountEpoch();
+    const seq = ++contextRequestSeq;
     summaryBox.textContent = 'Reading live MediKeep SQLite context...';
     try {
       const ctx = await fetchLiveHealthContext(patientId);
-      phiController.applyLoadedContext(ctx);
+      if (seq !== contextRequestSeq || !phiController.isCurrentEpoch(requestEpoch)) {
+        return false;
+      }
+      return phiController.applyLoadedContext(ctx, requestEpoch);
     } catch (error) {
-      phiController.handleContextError(error);
+      if (seq !== contextRequestSeq || !phiController.isCurrentEpoch(requestEpoch)) {
+        return false;
+      }
+      phiController.handleContextError(error, requestEpoch);
+      return false;
     }
   };
 
@@ -363,18 +367,23 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
       setNotice('Select a PNG, JPEG, WebP, or GIF image of a lab report or prescription.', true);
       return;
     }
+    const ocrEpoch = phiController.getAccountEpoch();
+    activeAbort?.abort();
     setNotice('Extracting text strictly on-device via optional Nimi OCR slot...');
     ocrBtn.disabled = true;
     const ocrAbort = new AbortController();
     activeAbort = ocrAbort;
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      if (ocrAbort.signal.aborted || !phiController.isCurrentEpoch(ocrEpoch)) {
+        return;
+      }
       const result = await runMedicalDocumentOcr({
         fileBytes: bytes,
         mimeType,
         signal: ocrAbort.signal,
       });
-      if (ocrAbort.signal.aborted) {
+      if (ocrAbort.signal.aborted || !phiController.isCurrentEpoch(ocrEpoch)) {
         return;
       }
       if (result.status === 'completed') {
@@ -389,14 +398,14 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
         setNotice(result.message, true);
       }
     } catch (error) {
-      if (!ocrAbort.signal.aborted) {
+      if (!ocrAbort.signal.aborted && phiController.isCurrentEpoch(ocrEpoch)) {
         setNotice(error instanceof Error ? error.message : 'Local document OCR failed.', true);
       }
     } finally {
       if (activeAbort === ocrAbort) {
         activeAbort = null;
+        ocrBtn.disabled = false;
       }
-      ocrBtn.disabled = false;
     }
   });
 
@@ -413,11 +422,15 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
 
   runBtn.addEventListener('click', async () => {
     if (activeAbort) return;
+    const runEpoch = phiController.getAccountEpoch();
     setNotice(null);
 
     // Always re-verify live MediKeep session context before sending any clinical prompt
     // so logged-out or switched accounts can never ground AI output on stale PHI.
     await loadContext(phiController.getSelectedPatientId());
+    if (!phiController.isCurrentEpoch(runEpoch) || backdrop.hidden) {
+      return;
+    }
 
     const controller = new AbortController();
     activeAbort = controller;
@@ -434,13 +447,13 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
         context: phiController.getLatestContext(),
         signal: controller.signal,
         onDelta: (text) => {
-          if (!controller.signal.aborted) {
+          if (!controller.signal.aborted && phiController.isCurrentEpoch(runEpoch)) {
             outputBox.textContent = text;
           }
         },
       });
 
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || !phiController.isCurrentEpoch(runEpoch)) {
         return;
       }
 
@@ -458,15 +471,15 @@ function mountHealthCopilotDrawer(shell: NimiShellElement | null): void {
         setNotice(result.message, true);
       }
     } catch (error) {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && phiController.isCurrentEpoch(runEpoch)) {
         setNotice(error instanceof Error ? error.message : 'Local AI request failed.', true);
       }
     } finally {
       if (activeAbort === controller) {
         activeAbort = null;
+        runBtn.disabled = false;
+        cancelBtn.hidden = true;
       }
-      runBtn.disabled = false;
-      cancelBtn.hidden = true;
     }
   });
 

@@ -33,12 +33,15 @@ import {
   type LiveHealthContext,
 } from '../../src-nimi/health-copilot.js';
 import {
+  attachCopilotPhiShellLifecycle,
   classifyMediKeepAuthFetch,
   createCopilotPhiSessionController,
   installAuthFetchObserver,
   shouldClearPhiOnScopeChange,
   SIGNED_OUT_SUMMARY,
   type CopilotPhiDomAdapter,
+  type ShellEventTargetLike,
+  type ShellSnapshotLike,
 } from '../../src-nimi/phi-session.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1228,5 +1231,225 @@ describe('On-Device Health Records Copilot, PHI Logout Hygiene & Optional Lab/Rx
       text: 'LIPID PANEL\nLDL 138 mg/dL',
     });
     expect(formatDocumentOcrText(undefined)).toBe('');
+  });
+
+  it('enforces App Shell 0.28.0 hard-cut PHI isolation (late-mount revoked, stable viewKey tracking, session-changed, direct viewKey switch, view===null non-revocation, monotonic accountEpoch write-back guard)', () => {
+    const makeHarness = () => {
+      const state = {
+        aborted: 0,
+        output: '',
+        prompt: '',
+        patientsRendered: [] as string[],
+        summary: '',
+        notice: null as string | null,
+        drawerOpen: true,
+      };
+      const adapter: CopilotPhiDomAdapter = {
+        abortActive: () => {
+          state.aborted += 1;
+        },
+        clearOutput: () => {
+          state.output = '';
+        },
+        clearPrompt: () => {
+          state.prompt = '';
+        },
+        clearPatients: () => {
+          state.patientsRendered = [];
+        },
+        setSummary: (text) => {
+          state.summary = text;
+        },
+        setNotice: (msg) => {
+          state.notice = msg;
+        },
+        closeDrawer: () => {
+          state.drawerOpen = false;
+        },
+        renderContext: (ctx) => {
+          state.patientsRendered = ctx.patients.map((p) => p.display_name);
+          state.summary = ctx.authenticated && ctx.snapshot ? ctx.snapshot.patient.display_name : SIGNED_OUT_SUMMARY;
+        },
+      };
+      const controller = createCopilotPhiSessionController(adapter);
+      return { state, controller };
+    };
+
+    const makeMockShell = (initialSnapshot: ShellSnapshotLike | null = null): EventTarget & ShellEventTargetLike & { snapshot: ShellSnapshotLike | null } => {
+      const target = new EventTarget() as EventTarget & ShellEventTargetLike & { snapshot: ShellSnapshotLike | null };
+      target.snapshot = initialSnapshot;
+      return target;
+    };
+
+    // 1. Late-mount `snapshot.revoked === true` MUST purge PHI immediately and bump accountEpoch
+    {
+      const { state, controller } = makeHarness();
+      state.prompt = 'Synthetic draft for Alex Chen';
+      state.output = 'Synthetic LDL summary';
+      controller.applyLoadedContext(sampleContextA);
+      const epochBefore = controller.getAccountEpoch();
+
+      const revokedShell = makeMockShell({ revoked: true, view: null });
+      const detach = attachCopilotPhiShellLifecycle(revokedShell, controller);
+
+      expect(controller.getAccountEpoch()).toBeGreaterThan(epochBefore);
+      expect(controller.getActiveViewKey()).toBeNull();
+      expect(controller.getLatestContext()).toBeNull();
+      expect(state.prompt).toBe('');
+      expect(state.output).toBe('');
+      expect(state.patientsRendered).toEqual([]);
+      expect(state.drawerOpen).toBe(false);
+      expect(state.aborted).toBe(1);
+      detach();
+    }
+
+    // 2. `snapshot.view === null` WITHOUT `snapshot.revoked === true` MUST NOT be treated as revocation
+    {
+      const { state, controller } = makeHarness();
+      state.prompt = 'Synthetic guest draft text';
+      state.output = 'Synthetic explanation';
+      controller.applyLoadedContext(sampleContextA);
+      const epochBefore = controller.getAccountEpoch();
+
+      const nullViewShell = makeMockShell({ revoked: false, view: null });
+      const detach = attachCopilotPhiShellLifecycle(nullViewShell, controller);
+
+      expect(controller.getAccountEpoch()).toBe(epochBefore);
+      expect(controller.getLatestContext()?.active_patient_id).toBe(1);
+      expect(state.prompt).toBe('Synthetic guest draft text');
+      expect(state.output).toBe('Synthetic explanation');
+      expect(state.drawerOpen).toBe(true);
+
+      // Subsequent state-change with view: null and revoked: false also must NOT revoke
+      nullViewShell.snapshot = { revoked: false, view: null };
+      nullViewShell.dispatchEvent(new CustomEvent('nimi:state-change', { detail: { snapshot: nullViewShell.snapshot } }));
+      expect(controller.getAccountEpoch()).toBe(epochBefore);
+      expect(state.prompt).toBe('Synthetic guest draft text');
+      detach();
+    }
+
+    // 3. First-time connect (`retained: false, reason: 'connected'`) MUST NOT wipe drafts;
+    //    stable `viewKey` is tracked (ignoring ephemeral `scope.viewKey`);
+    //    same-view transient disconnect + reconnect preserves drafts;
+    //    `session-changed` & direct connected `viewKey` switch purge PHI & guard stale write-backs!
+    {
+      const { state, controller } = makeHarness();
+      const shell = makeMockShell({ revoked: false, view: null });
+      const detach = attachCopilotPhiShellLifecycle(shell, controller);
+
+      state.prompt = 'Synthetic question about LDL';
+      state.output = 'Synthetic draft output';
+      controller.applyLoadedContext(sampleContextA);
+      const epochInitial = controller.getAccountEpoch();
+
+      // First-time connect arrives with retained: false (classic 0.28.0 bug trap)
+      expect(shouldClearPhiOnScopeChange({ retained: false, reason: 'connected', viewKey: 'view-alpha' }, null)).toBe(false);
+      shell.dispatchEvent(
+        new CustomEvent('nimi:scope-change', {
+          detail: {
+            scope: { viewKey: 'connection-1' },
+            viewKey: 'view-alpha',
+            retained: false,
+            reason: 'connected',
+          },
+        }),
+      );
+      expect(controller.getActiveViewKey()).toBe('view-alpha');
+      expect(controller.getAccountEpoch()).toBe(epochInitial);
+      expect(state.prompt).toBe('Synthetic question about LDL');
+      expect(state.output).toBe('Synthetic draft output');
+      expect(state.drawerOpen).toBe(true);
+
+      // Same-view transient disconnect (`retained: true`) aborts in-flight stream without purging vault or draft
+      const abortsBeforeTransient = state.aborted;
+      shell.dispatchEvent(
+        new CustomEvent('nimi:scope-change', {
+          detail: {
+            scope: null,
+            viewKey: 'view-alpha',
+            retained: true,
+            reason: 'transient-disconnect',
+          },
+        }),
+      );
+      expect(state.aborted).toBe(abortsBeforeTransient + 1);
+      expect(controller.getAccountEpoch()).toBe(epochInitial);
+      expect(controller.getActiveViewKey()).toBe('view-alpha');
+      expect(state.prompt).toBe('Synthetic question about LDL');
+      expect(state.output).toBe('Synthetic draft output');
+      expect(controller.getLatestContext()?.active_patient_id).toBe(1);
+      expect(state.drawerOpen).toBe(true);
+
+      // Reconnect on SAME stable viewKey with NEW ephemeral scope.viewKey MUST preserve draft
+      shell.dispatchEvent(
+        new CustomEvent('nimi:scope-change', {
+          detail: {
+            scope: { viewKey: 'connection-2' },
+            viewKey: 'view-alpha',
+            retained: true,
+            reason: 'connected',
+          },
+        }),
+      );
+      expect(controller.getAccountEpoch()).toBe(epochInitial);
+      expect(state.prompt).toBe('Synthetic question about LDL');
+      expect(state.drawerOpen).toBe(true);
+
+      // Start an async context/OCR operation at epochInitial, then fire direct connected viewKey switch -> view-beta
+      const capturedEpochA = controller.getAccountEpoch();
+      expect(shouldClearPhiOnScopeChange({ retained: false, reason: 'connected', viewKey: 'view-beta' }, 'view-alpha')).toBe(true);
+      shell.dispatchEvent(
+        new CustomEvent('nimi:scope-change', {
+          detail: {
+            scope: { viewKey: 'connection-3' },
+            viewKey: 'view-beta',
+            retained: false,
+            reason: 'connected',
+          },
+        }),
+      );
+      const epochAfterSwitch = controller.getAccountEpoch();
+      expect(epochAfterSwitch).toBeGreaterThan(capturedEpochA);
+      expect(controller.isCurrentEpoch(capturedEpochA)).toBe(false);
+      expect(controller.getActiveViewKey()).toBe('view-beta');
+      expect(controller.getLatestContext()).toBeNull();
+      expect(state.prompt).toBe('');
+      expect(state.output).toBe('');
+      expect(state.drawerOpen).toBe(false);
+
+      // Stale in-flight context fetch / error from capturedEpochA MUST NOT write back PHI!
+      expect(controller.applyLoadedContext(sampleContextA, capturedEpochA)).toBe(false);
+      expect(controller.handleContextError(new Error('stale error'), capturedEpochA)).toBe(false);
+      expect(controller.getLatestContext()).toBeNull();
+      expect(state.patientsRendered).toEqual([]);
+
+      // Re-load synthetic User B at new epoch, then fire `session-changed` -> purges PHI & bumps epoch monotonically
+      state.drawerOpen = true;
+      state.prompt = 'Jordan synthetic prompt';
+      state.output = 'Jordan synthetic output';
+      expect(controller.applyLoadedContext(sampleContextB, epochAfterSwitch)).toBe(true);
+      const epochBeforeSessionChanged = controller.getAccountEpoch();
+
+      shell.dispatchEvent(
+        new CustomEvent('nimi:scope-change', {
+          detail: {
+            scope: null,
+            viewKey: null,
+            retained: false,
+            reason: 'session-changed',
+          },
+        }),
+      );
+      expect(controller.getAccountEpoch()).toBeGreaterThan(epochBeforeSessionChanged);
+      expect(controller.isCurrentEpoch(epochBeforeSessionChanged)).toBe(false);
+      expect(controller.getLatestContext()).toBeNull();
+      expect(state.prompt).toBe('');
+      expect(state.output).toBe('');
+      expect(state.drawerOpen).toBe(false);
+
+      // Stale OCR/AI callback from epochBeforeSessionChanged rejected
+      expect(controller.applyLoadedContext(sampleContextB, epochBeforeSessionChanged)).toBe(false);
+      detach();
+    }
   });
 });
