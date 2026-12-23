@@ -88,3 +88,4 @@ metadata:
   author: Alex Fair and MediKeep contributors; Nimi adaptation contributors
   homepage_url: https://github.com/nimiplatform/MediKeep
   support_url: https://github.com/nimiplatform/MediKeep/issues
+  release_notes: RELEASE_NOTES.md

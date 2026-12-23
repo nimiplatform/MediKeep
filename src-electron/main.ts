@@ -64,7 +64,7 @@ if (process.platform === 'win32') {
 }
 
 const chromeHost = createNimiElectronAppChromeHost({
-  metadata: { name: 'MediKeep', version: '0.76.1' },
+  metadata: { name: 'MediKeep', version: '0.76.2' },
   allowedRendererUrls,
   app,
   titleBarStyle: 'native',
