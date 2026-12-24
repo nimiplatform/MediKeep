@@ -34,4 +34,4 @@ MediKeep 是一款隐私优先的本地个人与家庭医疗健康档案桌面�
 
 - Nimi 适配仓库：https://github.com/nimiplatform/MediKeep
 - 上游 MediKeep 项目（Apache-2.0）：https://github.com/afairgiant/MediKeep
-- 问题反馈与支持：https://github.com/nimiplatform/MediKeep/issues
+- 问题反馈与支持：[Nimi Issues](https://github.com/nimiplatform/nimi/issues)

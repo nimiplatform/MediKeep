@@ -34,4 +34,4 @@ AI routing is managed by Nimi Center on your Nimi PC. MediKeep never asks for ex
 
 - Adapted Nimi fork: https://github.com/nimiplatform/MediKeep
 - Upstream MediKeep project (Apache-2.0): https://github.com/afairgiant/MediKeep
-- Issue tracker and support: https://github.com/nimiplatform/MediKeep/issues
+- Issue tracker and support: [Nimi Issues](https://github.com/nimiplatform/nimi/issues)
