@@ -44,3 +44,8 @@ Dockerfile* text eol=lf
 *.ini text
 *.cfg text
 *.conf text 
+
+LICENSE -text
+/NIMI_APP.md text eol=lf
+/NIMI_APP.*.md text eol=lf
+/RELEASE_NOTES.md text eol=lf
