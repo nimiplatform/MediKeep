@@ -11,10 +11,10 @@ MediKeep is a privacy-first, local personal and family medical records manager f
 
 ## Models and configuration
 
-AI routing is managed by Nimi Center on your Nimi PC. MediKeep never asks for external API keys and disables upstream GitHub release polling so no health data leaves your device.
+Choose models in Nimi Center. Your medical records are stored on this PC. Both the health assistant and image recognition require local models and will stop if one is unavailable.
 
-- **Private Health Assistant (`assistant`, required for AI copilot, strictly on-device):** Declared with `local_only: true` (`allowed_routes: [local]`). Nimi Runtime enforces that all prompts grounded in your SQLite health records run exclusively on a local text model installed on your Nimi PC and are never sent to external cloud LLM providers.
-- **Lab & Prescription OCR Extractor (`ocr`, optional, strictly on-device):** Declared with `local_only: true` (`allowed_routes: [local]`). Optional local `document.ocr` model used only when you choose a local image file to extract text from a lab report or prescription for your review.
+- **Health assistant** uses your question and, when a patient record is open, a summary that can include the patient's name, birth date, gender, blood type, medications, conditions, allergies, test results, vital signs and recent visits. Check the selected patient before asking a question.
+- **Lab and prescription OCR** reads the image you select on this PC. Review the extracted text before using it.
 - **Cross-App Read-Only Integration (`io.github.nimiplatform.medikeep.records.v1`):** Exposes privacy-safe, read-only summary operations (`records.get_summary` and `records.list_medications`) backed by your live local SQLite database. Each operation requires explicit approval in Nimi Home and never exposes credentials, session tokens, passwords, or secrets.
 
 ## Privacy, medical disclaimer, and data handling

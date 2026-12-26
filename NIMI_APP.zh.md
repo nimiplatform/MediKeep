@@ -11,10 +11,10 @@ MediKeep 是一款隐私优先的本地个人与家庭医疗健康档案桌面�
 
 ## 模型与配置
 
-所有 AI 模型路由由 Nimi PC 上的 Nimi Center 统一管理，MediKeep 不会索要云端 API Key，且默认禁用上游 GitHub 版本更新外连检查。
+在 Nimi Center 中选择模型。健康档案保存在本机。健康助手和图片识别都只使用本地模型，模型不可用时会停止处理。
 
-- **私密健康助手（`assistant`，AI 功能必需，仅限本机）：** 在清单中声明为 `local_only: true`（`allowed_routes: [local]`）。Nimi Runtime 强制要求包含本地 SQLite 健康档案上下文的请求仅在你本机的本地文本模型上运行，绝不发送到云端大模型。
-- **检验单与处方 OCR 提取（`ocr`，可选，仅限本机）：** 声明为 `local_only: true`（`allowed_routes: [local]`），仅在你主动选择本地检验单或处方图片时运行本地 `document.ocr` 提取文本供你核对。
+- **健康助手**会读取你的问题。如果已打开患者档案，助手还会收到一份摘要，其中可能包含患者姓名、出生日期、性别、血型、用药、病症、过敏史、检验结果、体征和近期就诊记录。提问前请核对当前患者。
+- **检验单与处方识别**只在本机处理你选择的图片。使用识别结果前请核对原文。
 - **跨应用只读集成（`io.github.nimiplatform.medikeep.records.v1`）：** 向已获 Nimi Home 明确授权的其他应用提供隐私安全的实时 SQLite 只读摘要（`records.get_summary`、`records.list_medications`），绝不泄露账号凭证、密码哈希或令牌。
 
 ## 隐私说明、医疗免责声明与数据处理
